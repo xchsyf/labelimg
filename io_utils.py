@@ -12,6 +12,19 @@ from models import Annotation, Box, Polygon
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
+# 图片列表显示类型：jpg / png / jpg+png（后者保留全部原有支持格式）
+IMAGE_TYPE_EXTENSIONS = {
+    "jpg": {".jpg", ".jpeg"},
+    "png": {".png"},
+    "jpg+png": IMAGE_EXTS,
+}
+
+
+def filter_images_by_type(paths, image_type: str = "jpg+png") -> List[Path]:
+    """按显示类型过滤图片路径，不修改传入列表。"""
+    extensions = IMAGE_TYPE_EXTENSIONS.get(image_type, IMAGE_EXTS)
+    return [path for path in paths if path.suffix.lower() in extensions]
+
 # OpenCV 使用 BGR 顺序：class 0 -> 红通道，1 -> 绿通道，2 -> 蓝通道
 MASK_COLORS_BGR = [
     (0, 0, 255),

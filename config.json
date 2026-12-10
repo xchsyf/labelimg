@@ -1,14 +1,15 @@
 {
   "box_classes": [
-    "people",
-    "excavator"
+    "safety_belt"
   ],
   "seg_classes": [
-    "people",
+    "safety_belt",
     "excavator",
     "null"
   ],
   "output_dir": null,
   "auto_generate_mask": false,
-  "mask_suffix": ""
+  "mask_suffix": "",
+  "show_labels": true,
+  "image_filter": "jpg"
 }

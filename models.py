@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple, Optional
 
-VERSION = "v1.1"
+VERSION = "v1.2"
 
 
 @dataclass
@@ -75,6 +75,8 @@ class Config:
     MAX_SEG_CLASSES = 3
     DEFAULT_BOX_CLASSES = ["excavator", "people", "person", "car", "bicycle", "object"]
     DEFAULT_SEG_CLASSES = ["类别R", "类别G", "类别B"]
+    IMAGE_FILTER_TYPES = ("jpg", "png", "jpg+png")
+    DEFAULT_IMAGE_FILTER = "jpg+png"
     # 打包成 exe 后，config.json 放在 exe 同目录，方便用户直接编辑
     if getattr(sys, "frozen", False):
         CONFIG_FILE = Path(sys.executable).with_name("config.json")
@@ -88,6 +90,8 @@ class Config:
         self.output_dir: Optional[Path] = None
         self.auto_generate_mask: bool = True
         self.mask_suffix: str = "_mask"
+        self.show_labels: bool = True
+        self.image_filter: str = self.DEFAULT_IMAGE_FILTER
         self._mtime: Optional[int] = None
         self.last_error: str = ""
         self.load(create_if_missing=True)
@@ -136,6 +140,14 @@ class Config:
         if isinstance(suffix, str):
             self.mask_suffix = suffix.strip()
 
+        show_labels = data.get("show_labels")
+        if isinstance(show_labels, bool):
+            self.show_labels = show_labels
+
+        image_filter = data.get("image_filter")
+        if isinstance(image_filter, str) and image_filter in self.IMAGE_FILTER_TYPES:
+            self.image_filter = image_filter
+
         self._mtime = self.path.stat().st_mtime_ns
         return True
 
@@ -147,6 +159,8 @@ class Config:
             "output_dir": str(self.output_dir) if self.output_dir else None,
             "auto_generate_mask": self.auto_generate_mask,
             "mask_suffix": self.mask_suffix,
+            "show_labels": self.show_labels,
+            "image_filter": self.image_filter,
         }
         self.path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

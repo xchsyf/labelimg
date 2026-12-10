@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
 
 from canvas import SEG_COLORS, AnnotationCanvas, color_for_label, contrast_text_hex
 from io_utils import (
+    filter_images_by_type,
     list_images,
     load_polygons_for_image,
     mask_path_for,
@@ -53,7 +54,8 @@ class MainWindow(QMainWindow):
 
         self.config = Config()
         self.annotation = Annotation()
-        self.image_files = []
+        self.all_image_files = []  # 未经过滤的全部图片
+        self.image_files = []  # 当前过滤条件下显示的图片
         self.folder_root: Path = None
         self.current_index = -1
 
@@ -64,6 +66,7 @@ class MainWindow(QMainWindow):
         self.canvas.selectionChanged.connect(self.on_selection_changed)
         self.canvas.prevImageRequested.connect(self.prev_image)
         self.canvas.nextImageRequested.connect(self.next_image)
+        self.canvas.toggleLabelsRequested.connect(self.on_toggle_labels_requested)
         self.canvas.cursorMoved.connect(self.on_cursor_moved)
         self.canvas.statusHint.connect(self.on_status_hint)
 
@@ -145,6 +148,18 @@ class MainWindow(QMainWindow):
         self.on_suffix_mode_changed()
         self.apply_output_settings(show_message=False, save=False)
 
+        for widget in (self.show_labels_action, self.show_labels_check):
+            widget.blockSignals(True)
+            widget.setChecked(self.config.show_labels)
+            widget.blockSignals(False)
+        self.canvas.set_show_labels(self.config.show_labels)
+
+        self.image_filter_combo.blockSignals(True)
+        index = self.image_filter_combo.findText(self.config.image_filter)
+        self.image_filter_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.image_filter_combo.blockSignals(False)
+        self.refresh_image_list_by_filter()
+
         self.on_annotation_changed()
 
     # ---------- 界面构建 ----------
@@ -171,6 +186,12 @@ class MainWindow(QMainWindow):
         self._add_action(edit_menu, "下一张 (↓)", "Ctrl+Right", self.next_image)
 
         view_menu = menubar.addMenu("视图")
+        self.show_labels_action = QAction("显示标注标签 (L)", self)
+        self.show_labels_action.setCheckable(True)
+        self.show_labels_action.setChecked(True)
+        self.show_labels_action.toggled.connect(self.on_show_labels_toggled)
+        view_menu.addAction(self.show_labels_action)
+        view_menu.addSeparator()
         self._add_action(view_menu, "放大", "Ctrl++", self.zoom_in)
         self._add_action(view_menu, "缩小", "Ctrl+-", self.zoom_out)
         self._add_action(view_menu, "适应窗口", "F", self.fit_image)
@@ -250,14 +271,36 @@ class MainWindow(QMainWindow):
         toolbar.addAction("适应窗口", self.fit_image)
         toolbar.addAction("上一张", self.prev_image)
         toolbar.addAction("下一张", self.next_image)
+        toolbar.addSeparator()
+        self.show_labels_check = QCheckBox("显示标签")
+        self.show_labels_check.setChecked(True)
+        self.show_labels_check.setToolTip("开关图上显示的检测框类别与分割类别名（快捷键 L）")
+        self.show_labels_check.toggled.connect(self.on_show_labels_toggled)
+        toolbar.addWidget(self.show_labels_check)
 
     def _build_docks(self) -> None:
         image_dock = QDockWidget("图片列表", self)
         image_dock.setObjectName("imageDock")
+        image_panel = QWidget()
+        image_layout = QVBoxLayout(image_panel)
+        image_layout.setContentsMargins(4, 4, 4, 4)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("显示类型:"))
+        self.image_filter_combo = QComboBox()
+        self.image_filter_combo.addItems(["jpg+png", "jpg", "png"])
+        self.image_filter_combo.setToolTip(
+            "jpg 只显示 jpg/jpeg；png 只显示 png；jpg+png 显示全部支持的图片格式"
+        )
+        filter_row.addWidget(self.image_filter_combo, 1)
+        self.image_filter_combo.currentIndexChanged.connect(self.on_image_filter_changed)
+        image_layout.addLayout(filter_row)
+
         self.image_list = QListWidget()
         self.image_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.image_list.itemClicked.connect(self.on_image_list_clicked)
-        image_dock.setWidget(self.image_list)
+        image_layout.addWidget(self.image_list)
+        image_dock.setWidget(image_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, image_dock)
 
         annotation_dock = QDockWidget("标注面板", self)
@@ -373,10 +416,13 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        self.image_files = [Path(path)]
-        self.folder_root = self.image_files[0].parent
+        selected = Path(path)
+        self.all_image_files = [selected]
+        self.folder_root = selected.parent
+        self.image_files = [selected]
         self.image_list.clear()
-        self.image_list.addItem(Path(path).name)
+        self.image_list.addItem(selected.name)
+        self.current_index = -1
         self.load_image_at(0)
 
     def open_folder(self) -> None:
@@ -384,18 +430,82 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         self.folder_root = Path(folder)
-        self.image_files = list_images(self.folder_root, recursive=True)
+        self.all_image_files = list_images(self.folder_root, recursive=True)
+        self.current_index = -1
+        if not self.all_image_files:
+            self.image_files = []
+            self.image_list.clear()
+            QMessageBox.information(self, "提示", "所选文件夹（含子目录）中没有支持的图片")
+            return
+        self.refresh_image_list_by_filter()
+
+    def refresh_image_list_by_filter(self) -> None:
+        """按显示类型重建图片列表，并尽量保留当前正在编辑的图片。"""
+        previous = (
+            self.image_files[self.current_index]
+            if 0 <= self.current_index < len(self.image_files)
+            else None
+        )
+        self.image_files = filter_images_by_type(self.all_image_files, self.config.image_filter)
+
+        self.image_list.blockSignals(True)
         self.image_list.clear()
         for path in self.image_files:
             try:
-                label = str(path.relative_to(self.folder_root))
-            except ValueError:
+                label = str(path.relative_to(self.folder_root)) if self.folder_root else path.name
+            except (TypeError, ValueError):
                 label = path.name
             self.image_list.addItem(label)
-        if self.image_files:
+        self.image_list.blockSignals(False)
+
+        if previous in self.image_files:
+            self.current_index = self.image_files.index(previous)
+            self.sync_image_list()
+        elif self.image_files:
             self.load_image_at(0)
         else:
-            QMessageBox.information(self, "提示", "所选文件夹（含子目录）中没有支持的图片")
+            self.current_index = -1
+            self.annotation = Annotation()
+            self.canvas.set_annotation(self.annotation)
+            self.image_status.setText("未打开图片")
+            self.save_status.setText("自动保存: 就绪")
+            self.save_status.setStyleSheet("")
+            self.on_annotation_changed()
+            self.on_status_hint(
+                f"显示类型 {self.config.image_filter} 下没有图片"
+                if self.all_image_files
+                else "未打开图片或文件夹"
+            )
+
+    def on_image_filter_changed(self, index: int) -> None:
+        image_type = self.image_filter_combo.currentText()
+        self.config.image_filter = image_type
+        self.config.save()
+        self.refresh_image_list_by_filter()
+        self.on_status_hint(
+            f"图片列表显示类型: {image_type}，"
+            f"当前 {len(self.image_files)} / {len(self.all_image_files)} 张"
+        )
+
+    def set_show_labels(self, show: bool, save: bool = True, show_hint: bool = True) -> None:
+        """统一开关标签显示，并同步菜单、工具栏与画布。"""
+        show = bool(show)
+        self.config.show_labels = show
+        if save:
+            self.config.save()
+        for widget in (self.show_labels_action, self.show_labels_check):
+            widget.blockSignals(True)
+            widget.setChecked(show)
+            widget.blockSignals(False)
+        self.canvas.set_show_labels(show)
+        if show_hint:
+            self.on_status_hint("标注标签已显示" if show else "标注标签已隐藏")
+
+    def on_show_labels_toggled(self, checked: bool) -> None:
+        self.set_show_labels(checked)
+
+    def on_toggle_labels_requested(self) -> None:
+        self.set_show_labels(not self.config.show_labels)
 
     def load_image_at(self, index: int) -> None:
         if not 0 <= index < len(self.image_files):
@@ -819,6 +929,8 @@ class MainWindow(QMainWindow):
             "  · 切到下一张再返回时，分割区域会从 XML 恢复，可继续调整\n\n"
             "通用\n"
             "  · 类别定义在 config.json，改完文件约 1 秒自动同步；软件内改类别也会写回文件\n"
+            "  · 标签显示开关：工具栏“显示标签”或“视图 → 显示标注标签”（快捷键 L），关闭后图上不显示类别文字\n"
+            "  · 图片列表“显示类型”可切换 jpg / png / jpg+png，只列出对应格式的图片\n"
             "  · 滚轮缩放，中键拖拽平移，F 适应窗口\n"
             "  · 标注变动后自动保存（可在“设置”菜单关闭）\n"
             "  · 右侧“类别配置 → 分割图输出设置”可开关 PNG 自动生成、设置文件名后缀\n"

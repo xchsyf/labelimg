@@ -81,6 +81,7 @@ class AnnotationCanvas(QGraphicsView):
     statusHint = pyqtSignal(str)
     prevImageRequested = pyqtSignal()
     nextImageRequested = pyqtSignal()
+    toggleLabelsRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -104,6 +105,7 @@ class AnnotationCanvas(QGraphicsView):
         self.seg_class = 0
         self.seg_class_count = 3
         self.seg_class_names: List[str] = ["类别R", "类别G", "类别B"]
+        self.show_labels: bool = True
 
         self.selected: Optional[Tuple[str, int]] = None  # ("box"|"poly", index)
         self._drag = None  # new_box / move / resize / pan
@@ -122,6 +124,11 @@ class AnnotationCanvas(QGraphicsView):
 
     def set_seg_class_names(self, names: List[str]) -> None:
         self.seg_class_names = list(names)
+        self.redraw()
+
+    def set_show_labels(self, show: bool) -> None:
+        """开关图上标注标签（目标框类别与分割类别名）。"""
+        self.show_labels = bool(show)
         self.redraw()
 
     def set_annotation(self, annotation: Annotation) -> None:
@@ -453,6 +460,8 @@ class AnnotationCanvas(QGraphicsView):
             self.prevImageRequested.emit()
         elif event.key() == Qt.Key_Down:
             self.nextImageRequested.emit()
+        elif event.key() == Qt.Key_L:
+            self.toggleLabelsRequested.emit()
         else:
             super().keyPressEvent(event)
 
@@ -555,20 +564,21 @@ class AnnotationCanvas(QGraphicsView):
             rect.setBrush(QBrush(fill))
             self.scene_.addItem(rect)
 
-            label = QGraphicsTextItem(box.label)
-            label.setDefaultTextColor(QColor(contrast_text_hex(color)))
-            font = QFont()
-            font.setPointSize(9)
-            font.setBold(True)
-            label.setFont(font)
-            label_y = b.ymin - 20 if b.ymin >= 20 else b.ymin
-            label.setPos(b.xmin, label_y)
-            width = label.boundingRect().width() + 8
-            bg = QGraphicsRectItem(QRectF(b.xmin, label_y, width, 18))
-            bg.setBrush(QBrush(color))
-            bg.setPen(QPen(Qt.NoPen))
-            self.scene_.addItem(bg)
-            self.scene_.addItem(label)
+            if self.show_labels:
+                label = QGraphicsTextItem(box.label)
+                label.setDefaultTextColor(QColor(contrast_text_hex(color)))
+                font = QFont()
+                font.setPointSize(9)
+                font.setBold(True)
+                label.setFont(font)
+                label_y = b.ymin - 20 if b.ymin >= 20 else b.ymin
+                label.setPos(b.xmin, label_y)
+                width = label.boundingRect().width() + 8
+                bg = QGraphicsRectItem(QRectF(b.xmin, label_y, width, 18))
+                bg.setBrush(QBrush(color))
+                bg.setPen(QPen(Qt.NoPen))
+                self.scene_.addItem(bg)
+                self.scene_.addItem(label)
 
             if selected:
                 radius = self._pixel_radius(HANDLE_SIZE)
@@ -600,29 +610,30 @@ class AnnotationCanvas(QGraphicsView):
             item.setBrush(QBrush(fill))
             self.scene_.addItem(item)
 
-            cx = sum(p[0] for p in poly.points) / len(poly.points)
-            cy = sum(p[1] for p in poly.points) / len(poly.points)
-            label = (
-                self.seg_class_names[poly.class_id]
-                if poly.class_id < len(self.seg_class_names)
-                else f"类别{poly.class_id + 1}"
-            )
-            text = QGraphicsTextItem(label)
-            text.setDefaultTextColor(QColor("#ffffff"))
-            font = QFont()
-            font.setPointSize(9)
-            font.setBold(True)
-            text.setFont(font)
-            tx = cx - text.boundingRect().width() / 2
-            ty = cy - 9
-            text.setPos(tx, ty)
-            background = QGraphicsRectItem(
-                QRectF(tx - 4, ty - 2, text.boundingRect().width() + 8, 20)
-            )
-            background.setBrush(QBrush(color))
-            background.setPen(QPen(Qt.NoPen))
-            self.scene_.addItem(background)
-            self.scene_.addItem(text)
+            if self.show_labels:
+                cx = sum(p[0] for p in poly.points) / len(poly.points)
+                cy = sum(p[1] for p in poly.points) / len(poly.points)
+                label = (
+                    self.seg_class_names[poly.class_id]
+                    if poly.class_id < len(self.seg_class_names)
+                    else f"类别{poly.class_id + 1}"
+                )
+                text = QGraphicsTextItem(label)
+                text.setDefaultTextColor(QColor("#ffffff"))
+                font = QFont()
+                font.setPointSize(9)
+                font.setBold(True)
+                text.setFont(font)
+                tx = cx - text.boundingRect().width() / 2
+                ty = cy - 9
+                text.setPos(tx, ty)
+                background = QGraphicsRectItem(
+                    QRectF(tx - 4, ty - 2, text.boundingRect().width() + 8, 20)
+                )
+                background.setBrush(QBrush(color))
+                background.setPen(QPen(Qt.NoPen))
+                self.scene_.addItem(background)
+                self.scene_.addItem(text)
 
             if selected:
                 radius = self._pixel_radius(HANDLE_SIZE)
