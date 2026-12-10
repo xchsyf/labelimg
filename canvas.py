@@ -306,6 +306,60 @@ class AnnotationCanvas(QGraphicsView):
                 return i, index
         return None
 
+    @staticmethod
+    def _closest_point_on_segment(point: Point, start: Point, end: Point) -> Tuple[float, Point]:
+        """返回点到线段的距离，以及线段上距离最近的点。"""
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length_sq = dx * dx + dy * dy
+        if length_sq == 0:
+            return hypot(point[0] - start[0], point[1] - start[1]), start
+        t = ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_sq
+        t = min(max(t, 0.0), 1.0)
+        projected = (start[0] + t * dx, start[1] + t * dy)
+        return hypot(point[0] - projected[0], point[1] - projected[1]), projected
+
+    def _hit_polygon_edge(self, point: Point) -> Optional[Tuple[int, int, Point]]:
+        """返回 (多边形索引, 边起始顶点索引, 边上的插入位置)。"""
+        radius = self._pixel_radius(10)
+        min_vertex_gap = self._pixel_radius(4)
+        best = None
+        for i in range(len(self.annotation.polygons) - 1, -1, -1):
+            points = self.annotation.polygons[i].points
+            if len(points) < 2:
+                continue
+            for j in range(len(points)):
+                start, end = points[j], points[(j + 1) % len(points)]
+                distance, projected = self._closest_point_on_segment(point, start, end)
+                if distance > radius:
+                    continue
+                if (
+                    hypot(projected[0] - start[0], projected[1] - start[1]) < min_vertex_gap
+                    or hypot(projected[0] - end[0], projected[1] - end[1]) < min_vertex_gap
+                ):
+                    continue
+                if best is None or distance < best[0]:
+                    best = (distance, i, j, projected)
+        if best is None:
+            return None
+        return best[1], best[2], best[3]
+
+    def _insert_point_on_edge(self, point: Point) -> bool:
+        """在最近的分割区域边上插入顶点，返回是否插入成功。"""
+        hit = self._hit_polygon_edge(point)
+        if hit is None:
+            return False
+        poly_index, edge_index, inserted = hit
+        poly = self.annotation.polygons[poly_index]
+        poly.points.insert(edge_index + 1, inserted)
+        self.select(("poly", poly_index))
+        self._drag = None
+        self._move_origin = None
+        self._poly_before_drag = None
+        self.annotationChanged.emit()
+        self.statusHint.emit(f"已在边上插入顶点，共 {len(poly.points)} 个点")
+        self.redraw()
+        return True
+
     # ---------- 鼠标事件 ----------
 
     def mousePressEvent(self, event) -> None:
@@ -437,10 +491,25 @@ class AnnotationCanvas(QGraphicsView):
         self.redraw()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        if self.mode == "segment" and len(self._draft_points) >= 3:
-            self.finish_current_polygon()
-        else:
-            super().mouseDoubleClickEvent(event)
+        if self.mode == "segment" and event.button() == Qt.LeftButton:
+            if len(self._draft_points) >= 3:
+                self.finish_current_polygon()
+                return
+            point = self._clamp(self._scene_point(event.pos()))
+            # 首次点击若恰落在边界上可能误加了一个草稿点，双击插入时将其丢弃
+            if (
+                len(self._draft_points) == 1
+                and hypot(point[0] - self._draft_points[0][0], point[1] - self._draft_points[0][1])
+                < self._pixel_radius(6)
+            ):
+                self._draft_points = []
+            if (
+                not self._draft_points
+                and self.show_annotations
+                and self._insert_point_on_edge(point)
+            ):
+                return
+        super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:
         old_pos = self.mapToScene(event.pos())
