@@ -10,7 +10,7 @@
   "output_dir": null,
   "auto_generate_mask": false,
   "mask_suffix": "",
-  "show_labels": false,
-  "show_annotations": false,
+  "show_labels": true,
+  "show_annotations": true,
   "image_filter": "jpg"
 }
