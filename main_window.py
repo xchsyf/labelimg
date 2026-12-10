@@ -67,6 +67,7 @@ class MainWindow(QMainWindow):
         self.canvas.prevImageRequested.connect(self.prev_image)
         self.canvas.nextImageRequested.connect(self.next_image)
         self.canvas.toggleLabelsRequested.connect(self.on_toggle_labels_requested)
+        self.canvas.toggleAnnotationsRequested.connect(self.on_toggle_annotations_requested)
         self.canvas.cursorMoved.connect(self.on_cursor_moved)
         self.canvas.statusHint.connect(self.on_status_hint)
 
@@ -148,6 +149,12 @@ class MainWindow(QMainWindow):
         self.on_suffix_mode_changed()
         self.apply_output_settings(show_message=False, save=False)
 
+        for widget in (self.show_annotations_action, self.show_annotations_check):
+            widget.blockSignals(True)
+            widget.setChecked(self.config.show_annotations)
+            widget.blockSignals(False)
+        self.canvas.set_show_annotations(self.config.show_annotations)
+
         for widget in (self.show_labels_action, self.show_labels_check):
             widget.blockSignals(True)
             widget.setChecked(self.config.show_labels)
@@ -186,6 +193,11 @@ class MainWindow(QMainWindow):
         self._add_action(edit_menu, "下一张 (↓)", "Ctrl+Right", self.next_image)
 
         view_menu = menubar.addMenu("视图")
+        self.show_annotations_action = QAction("显示标注结果 (A)", self)
+        self.show_annotations_action.setCheckable(True)
+        self.show_annotations_action.setChecked(True)
+        self.show_annotations_action.toggled.connect(self.on_show_annotations_toggled)
+        view_menu.addAction(self.show_annotations_action)
         self.show_labels_action = QAction("显示标注标签 (L)", self)
         self.show_labels_action.setCheckable(True)
         self.show_labels_action.setChecked(True)
@@ -272,6 +284,11 @@ class MainWindow(QMainWindow):
         toolbar.addAction("上一张", self.prev_image)
         toolbar.addAction("下一张", self.next_image)
         toolbar.addSeparator()
+        self.show_annotations_check = QCheckBox("显示标注")
+        self.show_annotations_check.setChecked(True)
+        self.show_annotations_check.setToolTip("开关图上的目标框与分割区域（快捷键 A）")
+        self.show_annotations_check.toggled.connect(self.on_show_annotations_toggled)
+        toolbar.addWidget(self.show_annotations_check)
         self.show_labels_check = QCheckBox("显示标签")
         self.show_labels_check.setChecked(True)
         self.show_labels_check.setToolTip("开关图上显示的检测框类别与分割类别名（快捷键 L）")
@@ -506,6 +523,32 @@ class MainWindow(QMainWindow):
 
     def on_toggle_labels_requested(self) -> None:
         self.set_show_labels(not self.config.show_labels)
+
+    def set_show_annotations(
+        self, show: bool, save: bool = True, show_hint: bool = True
+    ) -> None:
+        """统一开关图上标注结果，并同步菜单、工具栏与画布。"""
+        show = bool(show)
+        self.config.show_annotations = show
+        if save:
+            self.config.save()
+        for widget in (self.show_annotations_action, self.show_annotations_check):
+            widget.blockSignals(True)
+            widget.setChecked(show)
+            widget.blockSignals(False)
+        self.canvas.set_show_annotations(show)
+        if show_hint:
+            self.on_status_hint(
+                "标注结果已显示"
+                if show
+                else "标注结果已隐藏（仍可绘制，重新打开即可看到）"
+            )
+
+    def on_show_annotations_toggled(self, checked: bool) -> None:
+        self.set_show_annotations(checked)
+
+    def on_toggle_annotations_requested(self) -> None:
+        self.set_show_annotations(not self.config.show_annotations)
 
     def load_image_at(self, index: int) -> None:
         if not 0 <= index < len(self.image_files):
@@ -929,6 +972,7 @@ class MainWindow(QMainWindow):
             "  · 切到下一张再返回时，分割区域会从 XML 恢复，可继续调整\n\n"
             "通用\n"
             "  · 类别定义在 config.json，改完文件约 1 秒自动同步；软件内改类别也会写回文件\n"
+            "  · 标注显示开关：工具栏“显示标注”或“视图 → 显示标注结果”（快捷键 A），关闭后图上不显示框与分割区域\n"
             "  · 标签显示开关：工具栏“显示标签”或“视图 → 显示标注标签”（快捷键 L），关闭后图上不显示类别文字\n"
             "  · 图片列表“显示类型”可切换 jpg / png / jpg+png，只列出对应格式的图片\n"
             "  · 滚轮缩放，中键拖拽平移，F 适应窗口\n"

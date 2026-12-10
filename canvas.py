@@ -82,6 +82,7 @@ class AnnotationCanvas(QGraphicsView):
     prevImageRequested = pyqtSignal()
     nextImageRequested = pyqtSignal()
     toggleLabelsRequested = pyqtSignal()
+    toggleAnnotationsRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -106,6 +107,7 @@ class AnnotationCanvas(QGraphicsView):
         self.seg_class_count = 3
         self.seg_class_names: List[str] = ["类别R", "类别G", "类别B"]
         self.show_labels: bool = True
+        self.show_annotations: bool = True
 
         self.selected: Optional[Tuple[str, int]] = None  # ("box"|"poly", index)
         self._drag = None  # new_box / move / resize / pan
@@ -129,6 +131,11 @@ class AnnotationCanvas(QGraphicsView):
     def set_show_labels(self, show: bool) -> None:
         """开关图上标注标签（目标框类别与分割类别名）。"""
         self.show_labels = bool(show)
+        self.redraw()
+
+    def set_show_annotations(self, show: bool) -> None:
+        """开关图上全部标注结果（目标框、多边形及其标签）。"""
+        self.show_annotations = bool(show)
         self.redraw()
 
     def set_annotation(self, annotation: Annotation) -> None:
@@ -462,6 +469,8 @@ class AnnotationCanvas(QGraphicsView):
             self.nextImageRequested.emit()
         elif event.key() == Qt.Key_L:
             self.toggleLabelsRequested.emit()
+        elif event.key() == Qt.Key_A:
+            self.toggleAnnotationsRequested.emit()
         else:
             super().keyPressEvent(event)
 
@@ -534,8 +543,10 @@ class AnnotationCanvas(QGraphicsView):
         if self.image_item.pixmap().isNull():
             return
 
-        self._draw_boxes()
-        self._draw_polygons()
+        if self.show_annotations:
+            self._draw_boxes()
+            self._draw_polygons()
+        # 绘制中的草稿始终显示，保证隐藏标注时仍能正常操作
         self._draw_draft()
 
     def _draw_boxes(self) -> None:

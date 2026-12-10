@@ -91,6 +91,7 @@ class Config:
         self.auto_generate_mask: bool = True
         self.mask_suffix: str = "_mask"
         self.show_labels: bool = True
+        self.show_annotations: bool = True
         self.image_filter: str = self.DEFAULT_IMAGE_FILTER
         self._mtime: Optional[int] = None
         self.last_error: str = ""
@@ -144,6 +145,10 @@ class Config:
         if isinstance(show_labels, bool):
             self.show_labels = show_labels
 
+        show_annotations = data.get("show_annotations")
+        if isinstance(show_annotations, bool):
+            self.show_annotations = show_annotations
+
         image_filter = data.get("image_filter")
         if isinstance(image_filter, str) and image_filter in self.IMAGE_FILTER_TYPES:
             self.image_filter = image_filter
@@ -160,6 +165,7 @@ class Config:
             "auto_generate_mask": self.auto_generate_mask,
             "mask_suffix": self.mask_suffix,
             "show_labels": self.show_labels,
+            "show_annotations": self.show_annotations,
             "image_filter": self.image_filter,
         }
         self.path.write_text(

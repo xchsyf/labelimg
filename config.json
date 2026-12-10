@@ -4,12 +4,13 @@
   ],
   "seg_classes": [
     "safety_belt",
-    "excavator",
+    "null",
     "null"
   ],
   "output_dir": null,
   "auto_generate_mask": false,
   "mask_suffix": "",
-  "show_labels": true,
+  "show_labels": false,
+  "show_annotations": false,
   "image_filter": "jpg"
 }
