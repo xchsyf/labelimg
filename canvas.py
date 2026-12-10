@@ -83,6 +83,8 @@ class AnnotationCanvas(QGraphicsView):
     nextImageRequested = pyqtSignal()
     toggleLabelsRequested = pyqtSignal()
     toggleAnnotationsRequested = pyqtSignal()
+    canUndoChanged = pyqtSignal(bool)
+    multiSelectionChanged = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -110,6 +112,7 @@ class AnnotationCanvas(QGraphicsView):
         self.show_annotations: bool = True
 
         self.selected: Optional[Tuple[str, int]] = None  # ("box"|"poly", index)
+        self.multi_selection: List[Tuple[str, int]] = []
         self._drag = None  # new_box / move / resize / pan
         self._start: Optional[Point] = None
         self._draft_box: Optional[Box] = None
@@ -121,6 +124,10 @@ class AnnotationCanvas(QGraphicsView):
         self._poly_before_drag: Optional[List[Point]] = None
         self._vertex_index: Optional[int] = None
         self._pan_last = None
+        self._undo_stack: List[tuple] = []
+        self._clipboard: List[Tuple[str, object]] = []
+        self._drag_undo_pushed = False
+        self._drag_items_snapshot: List[tuple] = []
 
     # ---------- 公共接口 ----------
 
@@ -138,12 +145,122 @@ class AnnotationCanvas(QGraphicsView):
         self.show_annotations = bool(show)
         self.redraw()
 
+    @staticmethod
+    def _copy_boxes(boxes: List[Box]) -> List[Box]:
+        return [Box(b.xmin, b.ymin, b.xmax, b.ymax, b.label, b.difficult) for b in boxes]
+
+    @staticmethod
+    def _copy_polygons(polygons: List[Polygon]) -> List[Polygon]:
+        return [Polygon(p.copy_points(), p.class_id) for p in polygons]
+
+    def _snapshot(self) -> tuple:
+        return (
+            self._copy_boxes(self.annotation.boxes),
+            self._copy_polygons(self.annotation.polygons),
+            self.selected,
+            tuple(self.multi_selection),
+        )
+
+    def push_undo(self) -> None:
+        """记录一次可撤销的标注快照。"""
+        self._undo_stack.append(self._snapshot())
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self.canUndoChanged.emit(True)
+
+    def undo(self) -> None:
+        """撤销最近一次标注变更（删除、新增、改类别、移动等）。"""
+        if not self._undo_stack:
+            self.statusHint.emit("没有可撤销的操作")
+            return
+        boxes, polygons, selected, multi = self._undo_stack.pop()
+        self.annotation.boxes = boxes
+        self.annotation.polygons = polygons
+        self.multi_selection = [
+            item for item in multi
+            if (item[0] == "box" and item[1] < len(boxes))
+            or (item[0] == "poly" and item[1] < len(polygons))
+        ]
+        self.selected = selected if selected in self.multi_selection else (
+            self.multi_selection[-1] if self.multi_selection else None
+        )
+        self._draft_points = []
+        self._draft_box = None
+        self._drag = None
+        self.annotationChanged.emit()
+        self.selectionChanged.emit(self.selected)
+        self.multiSelectionChanged.emit(list(self.multi_selection))
+        self.canUndoChanged.emit(bool(self._undo_stack))
+        self.statusHint.emit("已撤销上一步标注操作")
+        self.redraw()
+
+    def copy_selected(self) -> None:
+        """复制全部选中标注（支持 Ctrl 多选）；未选中时复制当前图片全部标注。"""
+        items = self.selected_items()
+        if items:
+            copied = []
+            for kind, index in items:
+                if kind == "box" and index < len(self.annotation.boxes):
+                    copied.append(("box", self._copy_boxes([self.annotation.boxes[index]])[0]))
+                elif kind == "poly" and index < len(self.annotation.polygons):
+                    copied.append(("poly", self._copy_polygons([self.annotation.polygons[index]])[0]))
+            if not copied:
+                self.statusHint.emit("选中标注已不存在，无法复制")
+                return
+            self._clipboard = copied
+            boxes = sum(1 for kind, _ in copied if kind == "box")
+            polys = len(copied) - boxes
+            message = f"已复制 {len(copied)} 个标注（{boxes} 个框、{polys} 个分割）"
+        else:
+            self._clipboard = [("box", item) for item in self._copy_boxes(self.annotation.boxes)]
+            self._clipboard += [
+                ("poly", item) for item in self._copy_polygons(self.annotation.polygons)
+            ]
+            if not self._clipboard:
+                self.statusHint.emit("当前图片没有可复制的标注")
+                return
+            message = (
+                f"已复制当前图片全部标注（{len(self.annotation.boxes)} 个框、"
+                f"{len(self.annotation.polygons)} 个分割）"
+            )
+        self.statusHint.emit(message + "，切换到其他图片后按 Ctrl+V 粘贴")
+
+    def paste(self) -> None:
+        """把剪贴板中的标注追加到当前图片，可跨图片使用。"""
+        if not self._clipboard:
+            self.statusHint.emit("剪贴板为空，请先按 Ctrl+C 复制标注")
+            return
+        self.push_undo()
+        pasted = []
+        for kind, item in self._clipboard:
+            if kind == "box":
+                clone = Box(item.xmin, item.ymin, item.xmax, item.ymax, item.label, item.difficult)
+                self.annotation.boxes.append(clone)
+                index = len(self.annotation.boxes) - 1
+            else:
+                clone = Polygon(item.copy_points(), item.class_id)
+                self.annotation.polygons.append(clone)
+                index = len(self.annotation.polygons) - 1
+            pasted.append((kind, index))
+        self.multi_selection = pasted
+        self.selected = pasted[0] if pasted else None
+        self.selectionChanged.emit(self.selected)
+        self.multiSelectionChanged.emit(list(self.multi_selection))
+        self.annotationChanged.emit()
+        self.statusHint.emit(f"已粘贴 {len(self._clipboard)} 个标注（按 Ctrl+Z 可撤销）")
+        self.redraw()
+
     def set_annotation(self, annotation: Annotation) -> None:
         self.annotation = annotation
         self.selected = None
+        self.multi_selection = []
         self._draft_box = None
         self._draft_points = []
         self._drag = None
+        self._drag_items_snapshot = []
+        self._undo_stack = []
+        self.canUndoChanged.emit(False)
+        self.multiSelectionChanged.emit([])
         if annotation.image_path and annotation.image_path.exists():
             self.image_item.setPixmap(QPixmap(str(annotation.image_path)))
         else:
@@ -158,6 +275,8 @@ class AnnotationCanvas(QGraphicsView):
         self._draft_box = None
         self._draft_points = []
         self._drag = None
+        self._drag_items_snapshot = []
+        self._clear_selection()
         self.statusHint.emit(
             "检测模式：拖拽鼠标画框，点击可选中并移动，四角可缩放"
             if mode == "detect"
@@ -173,36 +292,71 @@ class AnnotationCanvas(QGraphicsView):
     def zoom(self, factor: float) -> None:
         self.scale(factor, factor)
 
-    def select(self, selection: Optional[Tuple[str, int]]) -> None:
-        if selection != self.selected:
-            self.selected = selection
-            self.selectionChanged.emit(selection)
+    def selected_items(self) -> List[Tuple[str, int]]:
+        """当前选中的全部标注；支持 Ctrl 多选。"""
+        if self.multi_selection:
+            return list(self.multi_selection)
+        return [self.selected] if self.selected else []
+
+    def select(
+        self, selection: Optional[Tuple[str, int]], additive: bool = False
+    ) -> None:
+        """选中标注；additive=True 时按 Ctrl 切换多选状态。"""
+        changed = False
+        if additive and selection:
+            if selection in self.multi_selection:
+                self.multi_selection = [s for s in self.multi_selection if s != selection]
+                self.selected = self.multi_selection[-1] if self.multi_selection else None
+            else:
+                self.multi_selection.append(selection)
+                self.selected = selection
+            changed = True
+        else:
+            items = [selection] if selection else []
+            if selection != self.selected or items != self.multi_selection:
+                self.multi_selection = items
+                self.selected = selection
+                changed = True
+        if changed:
+            self.selectionChanged.emit(self.selected)
+            self.multiSelectionChanged.emit(list(self.multi_selection))
             self.redraw()
 
-    def delete_selected(self) -> None:
-        if not self.selected:
-            return
-        kind, index = self.selected
-        if kind == "box" and index < len(self.annotation.boxes):
-            del self.annotation.boxes[index]
-        elif kind == "poly" and index < len(self.annotation.polygons):
-            del self.annotation.polygons[index]
+    def _clear_selection(self) -> None:
         self.selected = None
-        self.annotationChanged.emit()
+        self.multi_selection = []
         self.selectionChanged.emit(None)
+        self.multiSelectionChanged.emit([])
+
+    def delete_selected(self) -> None:
+        items = self.selected_items()
+        if not items:
+            return
+        self.push_undo()
+        for kind in ("box", "poly"):
+            indices = sorted(
+                {index for item_kind, index in items if item_kind == kind}, reverse=True
+            )
+            targets = self.annotation.boxes if kind == "box" else self.annotation.polygons
+            for index in indices:
+                if index < len(targets):
+                    del targets[index]
+        self._clear_selection()
+        self.annotationChanged.emit()
         self.redraw()
 
     def clear_annotations(self) -> None:
+        self.push_undo()
         self.annotation.clear()
-        self.selected = None
+        self._clear_selection()
         self._draft_points = []
         self._draft_box = None
         self.annotationChanged.emit()
-        self.selectionChanged.emit(None)
         self.redraw()
 
     def finish_current_polygon(self) -> None:
         if len(self._draft_points) >= 3:
+            self.push_undo()
             poly = Polygon(list(self._draft_points), self.seg_class)
             self.annotation.polygons.append(poly)
             self.select(("poly", len(self.annotation.polygons) - 1))
@@ -233,6 +387,7 @@ class AnnotationCanvas(QGraphicsView):
                 continue
             index = self._nearest_vertex(points, point, radius)
             if index is not None:
+                self.push_undo()
                 del points[index]
                 self.select(("poly", i))
                 self.annotationChanged.emit()
@@ -349,6 +504,7 @@ class AnnotationCanvas(QGraphicsView):
         if hit is None:
             return False
         poly_index, edge_index, inserted = hit
+        self.push_undo()
         poly = self.annotation.polygons[poly_index]
         poly.points.insert(edge_index + 1, inserted)
         self.select(("poly", poly_index))
@@ -359,6 +515,19 @@ class AnnotationCanvas(QGraphicsView):
         self.statusHint.emit(f"已在边上插入顶点，共 {len(poly.points)} 个点")
         self.redraw()
         return True
+
+    def _snapshot_drag_items(self) -> None:
+        """记录本次拖拽涉及的全部选中项，支持多选整体移动。"""
+        self._drag_items_snapshot = []
+        for kind, index in self.selected_items():
+            if kind == "box" and index < len(self.annotation.boxes):
+                self._drag_items_snapshot.append(
+                    (kind, index, Box(**vars(self.annotation.boxes[index])))
+                )
+            elif kind == "poly" and index < len(self.annotation.polygons):
+                self._drag_items_snapshot.append(
+                    (kind, index, self.annotation.polygons[index].copy_points())
+                )
 
     # ---------- 鼠标事件 ----------
 
@@ -377,10 +546,14 @@ class AnnotationCanvas(QGraphicsView):
 
         point = self._clamp(self._scene_point(event.pos()))
         self._cursor = point
+        self._drag_undo_pushed = False
+        additive = bool(event.modifiers() & Qt.ControlModifier)
 
         if self.mode == "detect":
             handle = self._hit_handle(point)
-            if handle:
+            if handle and not additive:
+                self.push_undo()
+                self._drag_undo_pushed = True
                 self._drag = "resize"
                 self._resize_handle = handle
                 self._box_before_drag = self.annotation.boxes[self.selected[1]].ordered()
@@ -388,13 +561,19 @@ class AnnotationCanvas(QGraphicsView):
 
             index = self._hit_box(point)
             if index is not None:
-                self.select(("box", index))
+                self.select(("box", index), additive=additive)
+                if ("box", index) not in self.selected_items():
+                    return
+                self.push_undo()
+                self._drag_undo_pushed = True
                 self._drag = "move"
                 self._move_origin = point
                 self._box_before_drag = Box(**vars(self.annotation.boxes[index]))
+                self._snapshot_drag_items()
                 return
 
-            self.select(None)
+            if not additive:
+                self.select(None)
             self._start = point
             self._draft_box = Box(point[0], point[1], point[0], point[1], self.box_label)
             self._drag = "new_box"
@@ -402,7 +581,11 @@ class AnnotationCanvas(QGraphicsView):
         else:  # segment
             vertex = self._hit_polygon_vertex(point)
             if vertex is not None:
-                self.select(("poly", vertex[0]))
+                self.select(("poly", vertex[0]), additive=additive)
+                if ("poly", vertex[0]) not in self.selected_items():
+                    return
+                self.push_undo()
+                self._drag_undo_pushed = True
                 self._drag = "move_vertex"
                 self._vertex_index = vertex[1]
                 return
@@ -410,10 +593,15 @@ class AnnotationCanvas(QGraphicsView):
             if not self._draft_points:
                 index = self._hit_polygon(point)
                 if index is not None:
-                    self.select(("poly", index))
+                    self.select(("poly", index), additive=additive)
+                    if ("poly", index) not in self.selected_items():
+                        return
+                    self.push_undo()
+                    self._drag_undo_pushed = True
                     self._drag = "move"
                     self._move_origin = point
                     self._poly_before_drag = self.annotation.polygons[index].copy_points()
+                    self._snapshot_drag_items()
                     return
 
             # 避免双击产生的重复顶点
@@ -429,7 +617,8 @@ class AnnotationCanvas(QGraphicsView):
                     self.finish_current_polygon()
                     return
 
-            self.select(None)
+            if not additive:
+                self.select(None)
             self._draft_points.append(point)
             self.statusHint.emit(
                 f"已添加 {len(self._draft_points)} 个顶点；双击或 Enter 完成，Esc 取消"
@@ -474,6 +663,7 @@ class AnnotationCanvas(QGraphicsView):
         if self._drag == "new_box" and self._draft_box is not None:
             box = self._draft_box.ordered()
             if box.xmax - box.xmin >= 3 and box.ymax - box.ymin >= 3:
+                self.push_undo()
                 self.annotation.boxes.append(box)
                 self.select(("box", len(self.annotation.boxes) - 1))
                 self.annotationChanged.emit()
@@ -482,11 +672,16 @@ class AnnotationCanvas(QGraphicsView):
         elif self._drag in ("move", "resize", "move_vertex"):
             self.annotationChanged.emit()
 
+        if self._drag_undo_pushed and self._undo_stack and self._undo_stack[-1] == self._snapshot():
+            self._undo_stack.pop()
+            self.canUndoChanged.emit(bool(self._undo_stack))
+        self._drag_undo_pushed = False
         self._drag = None
         self._vertex_index = None
         self._start = None
         self._box_before_drag = None
         self._poly_before_drag = None
+        self._drag_items_snapshot = []
         self._resize_handle = None
         self.redraw()
 
@@ -524,6 +719,7 @@ class AnnotationCanvas(QGraphicsView):
             self._draft_points = []
             self._draft_box = None
             self._drag = None
+            self._drag_items_snapshot = []
             self.select(None)
             self.statusHint.emit("已取消当前绘制")
             self.redraw()
@@ -532,6 +728,12 @@ class AnnotationCanvas(QGraphicsView):
                 self.finish_current_polygon()
         elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             self.delete_selected()
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_Z:
+            self.undo()
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_C:
+            self.copy_selected()
+        elif event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_V:
+            self.paste()
         elif event.key() == Qt.Key_Up:
             self.prevImageRequested.emit()
         elif event.key() == Qt.Key_Down:
@@ -546,26 +748,33 @@ class AnnotationCanvas(QGraphicsView):
     # ---------- 编辑操作 ----------
 
     def _move_selected(self, point: Point) -> None:
-        if not self.selected or not self._move_origin:
+        if not self._move_origin:
             return
         dx = point[0] - self._move_origin[0]
         dy = point[1] - self._move_origin[1]
         w, h = self.annotation.width, self.annotation.height
+        snapshots = self._drag_items_snapshot
 
-        if self.selected[0] == "box" and self._box_before_drag is not None:
-            b = self._box_before_drag
-            dx = min(max(dx, -min(b.xmin, b.xmax)), w - max(b.xmin, b.xmax))
-            dy = min(max(dy, -min(b.ymin, b.ymax)), h - max(b.ymin, b.ymax))
-            box = self.annotation.boxes[self.selected[1]]
-            box.xmin, box.ymin = b.xmin + dx, b.ymin + dy
-            box.xmax, box.ymax = b.xmax + dx, b.ymax + dy
-        elif self.selected[0] == "poly" and self._poly_before_drag:
-            xs = [p[0] for p in self._poly_before_drag]
-            ys = [p[1] for p in self._poly_before_drag]
-            dx = min(max(dx, -min(xs)), w - max(xs))
-            dy = min(max(dy, -min(ys)), h - max(ys))
-            poly = self.annotation.polygons[self.selected[1]]
-            poly.points = [(x + dx, y + dy) for x, y in self._poly_before_drag]
+        for kind, index, snap in snapshots:
+            if kind == "box":
+                coords = (snap.xmin, snap.xmax)
+                dx = min(max(dx, -min(coords)), w - max(coords))
+                coords = (snap.ymin, snap.ymax)
+                dy = min(max(dy, -min(coords)), h - max(coords))
+            else:
+                xs = [p[0] for p in snap]
+                ys = [p[1] for p in snap]
+                dx = min(max(dx, -min(xs)), w - max(xs))
+                dy = min(max(dy, -min(ys)), h - max(ys))
+        for kind, index, snap in snapshots:
+            if kind == "box" and index < len(self.annotation.boxes):
+                box = self.annotation.boxes[index]
+                box.xmin, box.ymin = snap.xmin + dx, snap.ymin + dy
+                box.xmax, box.ymax = snap.xmax + dx, snap.ymax + dy
+            elif kind == "poly" and index < len(self.annotation.polygons):
+                self.annotation.polygons[index].points = [
+                    (x + dx, y + dy) for x, y in snap
+                ]
 
     def _resize_selected(self, point: Point) -> None:
         if (
@@ -619,9 +828,10 @@ class AnnotationCanvas(QGraphicsView):
         self._draw_draft()
 
     def _draw_boxes(self) -> None:
+        selected_keys = set(self.selected_items())
         for i, box in enumerate(self.annotation.boxes):
             b = box.ordered()
-            selected = self.selected == ("box", i)
+            selected = ("box", i) in selected_keys
             color = color_for_label(box.label)
             if selected:
                 offset = self._pixel_radius(4)
@@ -676,10 +886,11 @@ class AnnotationCanvas(QGraphicsView):
                     self.scene_.addItem(handle)
 
     def _draw_polygons(self) -> None:
+        selected_keys = set(self.selected_items())
         for i, poly in enumerate(self.annotation.polygons):
             if len(poly.points) < 3:
                 continue
-            selected = self.selected == ("poly", i)
+            selected = ("poly", i) in selected_keys
             color = SEG_COLORS[poly.class_id] if poly.class_id < len(SEG_COLORS) else SEG_COLORS[0]
             item = QGraphicsPolygonItem(
                 QPolygonF([QPointF(x, y) for x, y in poly.points])

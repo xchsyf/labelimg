@@ -64,6 +64,7 @@ class MainWindow(QMainWindow):
         self.canvas.annotationChanged.connect(self.on_annotation_changed)
         self.canvas.annotationChanged.connect(self.auto_save)
         self.canvas.selectionChanged.connect(self.on_selection_changed)
+        self.canvas.multiSelectionChanged.connect(self.on_multi_selection_changed)
         self.canvas.prevImageRequested.connect(self.prev_image)
         self.canvas.nextImageRequested.connect(self.next_image)
         self.canvas.toggleLabelsRequested.connect(self.on_toggle_labels_requested)
@@ -186,6 +187,12 @@ class MainWindow(QMainWindow):
         self._add_action(file_menu, "退出", "Ctrl+Q", self.close)
 
         edit_menu = menubar.addMenu("编辑")
+        self.undo_action = self._add_action(edit_menu, "撤销 (Ctrl+Z)", "", self.canvas.undo)
+        self.undo_action.setEnabled(False)
+        self.canvas.canUndoChanged.connect(self.undo_action.setEnabled)
+        self._add_action(edit_menu, "复制 (Ctrl+C)", "", self.canvas.copy_selected)
+        self._add_action(edit_menu, "粘贴 (Ctrl+V)", "", self.canvas.paste)
+        edit_menu.addSeparator()
         self._add_action(edit_menu, "删除选中", "Del", self.delete_selected)
         self._add_action(edit_menu, "清空当前图片标注", "", self.clear_annotations)
         edit_menu.addSeparator()
@@ -337,6 +344,7 @@ class MainWindow(QMainWindow):
         label_row.addWidget(self.selected_label_combo)
         ann_layout.addLayout(label_row)
         self.annotation_list = QListWidget()
+        self.annotation_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.annotation_list.itemClicked.connect(self.on_annotation_item_clicked)
         ann_layout.addWidget(self.annotation_list)
         button_row = QHBoxLayout()
@@ -751,6 +759,7 @@ class MainWindow(QMainWindow):
         if selection and selection[0] == "poly" and selection[1] < len(self.annotation.polygons):
             poly = self.annotation.polygons[selection[1]]
             if poly.class_id != class_id:
+                self.canvas.push_undo()
                 poly.class_id = class_id
                 self.canvas.redraw()
                 self.on_annotation_changed()
@@ -849,6 +858,7 @@ class MainWindow(QMainWindow):
             item.setData(Qt.UserRole, ("poly", i))
             self.annotation_list.addItem(item)
         self.on_selection_changed(self.canvas.selected)
+        self.on_multi_selection_changed(self.canvas.multi_selection, show_hint=False)
 
     def on_selected_label_changed(self, text: str) -> None:
         text = text.strip()
@@ -861,6 +871,7 @@ class MainWindow(QMainWindow):
             box = self.annotation.boxes[selection[1]]
             if box.label == text:
                 return
+            self.canvas.push_undo()
             box.label = text
             self.canvas.redraw()
             self.on_annotation_changed()
@@ -875,6 +886,7 @@ class MainWindow(QMainWindow):
             poly = self.annotation.polygons[selection[1]]
             if poly.class_id == class_id:
                 return
+            self.canvas.push_undo()
             poly.class_id = class_id
             self.canvas.seg_class = class_id
             self.seg_buttons[class_id].blockSignals(True)
@@ -920,8 +932,23 @@ class MainWindow(QMainWindow):
             combo.setCurrentText("")
         combo.blockSignals(False)
 
+    def on_multi_selection_changed(self, selections, show_hint: bool = True) -> None:
+        self.annotation_list.blockSignals(True)
+        self.annotation_list.clearSelection()
+        wanted = {tuple(item) for item in selections}
+        for i in range(self.annotation_list.count()):
+            item = self.annotation_list.item(i)
+            if tuple(item.data(Qt.UserRole)) in wanted:
+                item.setSelected(True)
+        self.annotation_list.blockSignals(False)
+        if show_hint and len(selections) > 1:
+            self.on_status_hint(
+                f"已选中 {len(selections)} 个标注，可按 Ctrl+C 复制、Ctrl+V 粘贴"
+            )
+
     def on_annotation_item_clicked(self, item: QListWidgetItem) -> None:
-        self.canvas.select(item.data(Qt.UserRole))
+        additive = bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+        self.canvas.select(item.data(Qt.UserRole), additive=additive)
 
     def on_cursor_moved(self, x: float, y: float) -> None:
         self.position_status.setText(f"x: {int(x)}, y: {int(y)}")
@@ -974,6 +1001,9 @@ class MainWindow(QMainWindow):
             "  · 类别定义在 config.json，改完文件约 1 秒自动同步；软件内改类别也会写回文件\n"
             "  · 标注显示开关：工具栏“显示标注”或“视图 → 显示标注结果”（快捷键 A），关闭后图上不显示框与分割区域\n"
             "  · 标签显示开关：工具栏“显示标签”或“视图 → 显示标注标签”（快捷键 L），关闭后图上不显示类别文字\n"
+            "  · Ctrl+Z 撤销删除/新增/改类别/移动等操作；切换图片后撤销历史清空\n"
+            "  · 按住 Ctrl 点击可多选目标框/分割（再点一次取消），可一次删除、整体移动并批量复制粘贴\n"
+            "  · Ctrl+C 复制全部选中标注（无选中则复制当前图片全部），切到下一张后 Ctrl+V 粘贴\n"
             "  · 图片列表“显示类型”可切换 jpg / png / jpg+png，只列出对应格式的图片\n"
             "  · 滚轮缩放，中键拖拽平移，F 适应窗口\n"
             "  · 标注变动后自动保存（可在“设置”菜单关闭）\n"
