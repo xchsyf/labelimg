@@ -69,6 +69,61 @@ class Annotation:
         return not self.boxes and not self.polygons
 
 
+# 由分割生成检测框时视为占位、不生成框的类别名（忽略大小写）
+IGNORED_BOX_LABELS = {"", "null", "none", "background", "ignore", "背景"}
+
+
+def box_label_from_polygon(polygon: Polygon, seg_classes: List[str]) -> Optional[str]:
+    """分割区域对应的检测类别名；占位类别返回 None 表示跳过。"""
+    class_id = polygon.class_id
+    name = str(seg_classes[class_id]).strip() if 0 <= class_id < len(seg_classes) else ""
+    if name.lower() in IGNORED_BOX_LABELS:
+        return None
+    return name or f"类别{class_id + 1}"
+
+
+def boxes_from_polygons(
+    polygons: List[Polygon],
+    seg_classes: List[str],
+    width: int = 0,
+    height: int = 0,
+) -> List[Box]:
+    """用每个分割多边形的外接矩形生成检测框，并按图片尺寸裁剪。"""
+    boxes: List[Box] = []
+    for poly in polygons:
+        if len(poly.points) < 3:
+            continue
+        label = box_label_from_polygon(poly, seg_classes)
+        if label is None:
+            continue
+        xs = [point[0] for point in poly.points]
+        ys = [point[1] for point in poly.points]
+        xmin, xmax = min(xs), max(xs)
+        ymin, ymax = min(ys), max(ys)
+        if width > 0:
+            xmin = max(0.0, min(xmin, float(width)))
+            xmax = max(0.0, min(xmax, float(width)))
+        if height > 0:
+            ymin = max(0.0, min(ymin, float(height)))
+            ymax = max(0.0, min(ymax, float(height)))
+        if xmax - xmin < 1 or ymax - ymin < 1:
+            continue
+        boxes.append(Box(xmin, ymin, xmax, ymax, label))
+    return boxes
+
+
+def box_signature(box: Box) -> Tuple[int, int, int, int, str]:
+    """生成框的去重键：坐标四舍五入到整数像素，并包含类别名。"""
+    b = box.ordered()
+    return (
+        int(round(b.xmin)),
+        int(round(b.ymin)),
+        int(round(b.xmax)),
+        int(round(b.ymax)),
+        b.label.strip(),
+    )
+
+
 class Config:
     """类别与输出配置，持久化到 config.json，支持外部修改后热同步。"""
 

@@ -2,6 +2,7 @@
 
 from html import escape as html_escape
 from pathlib import Path
+from typing import List, Set
 
 from PyQt5.QtCore import Qt, QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices, QKeySequence
@@ -43,7 +44,14 @@ from io_utils import (
     save_annotation,
     write_mask_png,
 )
-from models import VERSION, Annotation, Config
+from models import (
+    VERSION,
+    Annotation,
+    Box,
+    Config,
+    box_signature,
+    boxes_from_polygons,
+)
 
 
 class MainWindow(QMainWindow):
@@ -183,6 +191,7 @@ class MainWindow(QMainWindow):
         self._add_action(file_menu, "导出检测 XML", "", self.export_xml)
         self._add_action(file_menu, "导出分割 PNG", "", self.export_mask)
         self._add_action(file_menu, "一键导出所有分割图", "", self.export_all_masks)
+        self._add_action(file_menu, "一键由分割生成所有检测框", "", self.generate_boxes_for_all)
         file_menu.addSeparator()
         self._add_action(file_menu, "退出", "Ctrl+Q", self.close)
 
@@ -192,6 +201,7 @@ class MainWindow(QMainWindow):
         self.canvas.canUndoChanged.connect(self.undo_action.setEnabled)
         self._add_action(edit_menu, "复制 (Ctrl+C)", "", self.canvas.copy_selected)
         self._add_action(edit_menu, "粘贴 (Ctrl+V)", "", self.canvas.paste)
+        self._add_action(edit_menu, "由分割生成检测框（当前图）", "", self.generate_boxes_from_polygons)
         edit_menu.addSeparator()
         self._add_action(edit_menu, "删除选中", "Del", self.delete_selected)
         self._add_action(edit_menu, "清空当前图片标注", "", self.clear_annotations)
@@ -248,6 +258,7 @@ class MainWindow(QMainWindow):
         toolbar.addAction("打开文件夹", self.open_folder)
         toolbar.addAction("保存", self.save)
         toolbar.addAction("导出全部Mask", self.export_all_masks)
+        toolbar.addAction("一键分割转检测框", self.generate_boxes_for_all)
         toolbar.addSeparator()
 
         toolbar.addWidget(QLabel("模式:"))
@@ -352,8 +363,12 @@ class MainWindow(QMainWindow):
         delete_button.clicked.connect(self.delete_selected)
         clear_button = QPushButton("清空")
         clear_button.clicked.connect(self.clear_annotations)
+        generate_button = QPushButton("分割→检测框")
+        generate_button.setToolTip("根据当前图片的分割区域生成检测框，重复点击不会生成重复的框")
+        generate_button.clicked.connect(self.generate_boxes_from_polygons)
         button_row.addWidget(delete_button)
         button_row.addWidget(clear_button)
+        button_row.addWidget(generate_button)
         ann_layout.addLayout(button_row)
         tabs.addTab(annotation_page, "标注列表")
 
@@ -667,6 +682,169 @@ class MainWindow(QMainWindow):
             f"共 {total} 张图片：生成 {generated} 张，跳过 {skipped} 张（无分割标注）"
             + (f"，失败 {failed} 张" if failed else "")
             + f"。\n输出后缀: {self.config.mask_suffix or '（原名）'}",
+        )
+
+    # ---------- 由分割生成检测框 ----------
+
+    def generate_boxes_from_polygons(self) -> None:
+        """当前图片：用分割多边形的外接矩形生成检测框。"""
+        self._generate_boxes_for_current(show_message=True)
+
+    @staticmethod
+    def _filter_new_boxes(existing: List[Box], generated: List[Box]) -> List[Box]:
+        """过滤掉与已有框坐标、类别相同的项，避免重复点击产生重复框。"""
+        seen = {box_signature(box) for box in existing}
+        new_boxes = []
+        for box in generated:
+            signature = box_signature(box)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            new_boxes.append(box)
+        return new_boxes
+
+    def _register_box_labels(self, labels: Set[str]) -> None:
+        """把新生成的类别补进检测类别列表，保证下拉框和图例包含它们。"""
+        missing = [label for label in sorted(labels) if label not in self.config.box_classes]
+        if not missing:
+            return
+        self.config.box_classes.extend(missing)
+        self.config.save()
+        self.box_class_edit.setText(", ".join(self.config.box_classes))
+        current = self.combo_box_class.currentText()
+        self.combo_box_class.blockSignals(True)
+        self.combo_box_class.clear()
+        self.combo_box_class.addItems(self.config.box_classes)
+        if current in self.config.box_classes:
+            self.combo_box_class.setCurrentIndex(self.config.box_classes.index(current))
+        self.combo_box_class.blockSignals(False)
+        self.canvas.box_label = self.combo_box_class.currentText() or "object"
+        self.selected_label_combo.blockSignals(True)
+        self.selected_label_combo.clear()
+        self.selected_label_combo.addItems(self.config.box_classes)
+        self.selected_label_combo.blockSignals(False)
+        self.on_selection_changed(self.canvas.selected)
+        self.refresh_box_legend()
+
+    def _generate_boxes_for_current(self, show_message: bool) -> List[Box]:
+        generated = boxes_from_polygons(
+            self.annotation.polygons,
+            self.config.seg_classes,
+            self.annotation.width,
+            self.annotation.height,
+        )
+        if not generated:
+            if show_message:
+                QMessageBox.information(self, "提示", "当前图片没有可生成检测框的分割区域。")
+            return []
+        new_boxes = self._filter_new_boxes(self.annotation.boxes, generated)
+        if not new_boxes:
+            if show_message:
+                QMessageBox.information(self, "提示", "这些分割区域已经生成过检测框，没有新增。")
+            return []
+
+        self.canvas.push_undo()
+        selections = []
+        for box in new_boxes:
+            selections.append(("box", len(self.annotation.boxes)))
+            self.annotation.boxes.append(box)
+        self.canvas.multi_selection = selections
+        self.canvas.selected = selections[0]
+        self.canvas.selectionChanged.emit(self.canvas.selected)
+        self.canvas.multiSelectionChanged.emit(list(selections))
+        self._register_box_labels({box.label for box in new_boxes})
+        self.canvas.redraw()
+        self.canvas.annotationChanged.emit()
+
+        message = f"由 {len(self.annotation.polygons)} 个分割区域生成 {len(new_boxes)} 个检测框，已自动保存。"
+        if show_message:
+            QMessageBox.information(self, "生成完成", message)
+        else:
+            self.on_status_hint(message)
+        return new_boxes
+
+    def generate_boxes_for_all(self) -> None:
+        """批量：为所有图片由分割生成检测框，当前图片使用内存中的标注。"""
+        if not self.image_files:
+            QMessageBox.information(self, "提示", "请先打开图片或文件夹")
+            return
+
+        total = len(self.image_files)
+        progress = QProgressDialog("正在由分割生成检测框...", "取消", 0, total, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        generated_images = skipped = failed = total_boxes = 0
+        labels: Set[str] = set()
+
+        for index, path in enumerate(self.image_files):
+            progress.setValue(index)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                break
+            try:
+                if index == self.current_index:
+                    added = self._generate_boxes_for_current(show_message=False)
+                    added_count = len(added)
+                    labels.update(box.label for box in added)
+                else:
+                    polygons = load_polygons_for_image(
+                        path, self.config.output_dir, self.config.mask_suffix
+                    )
+                    if not polygons:
+                        skipped += 1
+                        continue
+                    width, height = read_image_size(path)
+                    generated = boxes_from_polygons(
+                        polygons, self.config.seg_classes, width, height
+                    )
+                    if not generated:
+                        skipped += 1
+                        continue
+                    existing = read_boxes_from_xml(path.with_suffix(".xml"))
+                    if self.config.output_dir:
+                        existing.extend(
+                            read_boxes_from_xml(self.config.output_dir / f"{path.stem}.xml")
+                        )
+                    new_boxes = self._filter_new_boxes(existing, generated)
+                    if not new_boxes:
+                        skipped += 1
+                        continue
+                    annotation = Annotation(
+                        image_path=path,
+                        width=width,
+                        height=height,
+                        boxes=existing + new_boxes,
+                        polygons=polygons,
+                    )
+                    save_annotation(
+                        annotation,
+                        self.config.output_dir,
+                        force_xml=True,
+                        auto_generate_mask=False,
+                        seg_labels=self.config.seg_classes,
+                        mask_suffix=self.config.mask_suffix,
+                    )
+                    added_count = len(new_boxes)
+                    labels.update(box.label for box in new_boxes)
+                if added_count:
+                    generated_images += 1
+                    total_boxes += added_count
+                else:
+                    skipped += 1
+            except Exception as exc:
+                failed += 1
+                self.on_status_hint(f"处理 {path.name} 失败: {exc}")
+
+        progress.setValue(total)
+        progress.close()
+        self._register_box_labels(labels)
+        QMessageBox.information(
+            self,
+            "处理完成",
+            f"共 {total} 张图片：{generated_images} 张生成了 {total_boxes} 个检测框，"
+            f"跳过 {skipped} 张（无分割或框已存在）"
+            + (f"，失败 {failed} 张" if failed else "")
+            + "。\n类别取分割类别名，已有相同框不会重复生成。",
         )
 
     def _do_save(self, force_xml: bool, force_mask: bool) -> None:
@@ -1008,6 +1186,8 @@ class MainWindow(QMainWindow):
             "  · 滚轮缩放，中键拖拽平移，F 适应窗口\n"
             "  · 标注变动后自动保存（可在“设置”菜单关闭）\n"
             "  · 右侧“类别配置 → 分割图输出设置”可开关 PNG 自动生成、设置文件名后缀\n"
+            "  · 右侧标注面板“分割→检测框”只为当前图片生成框；工具栏“一键分割转检测框”批量处理所有图片\n"
+            "  · 生成规则：每个分割多边形取外接矩形，类别取分割类别名（null/none/background/背景 等占位类别跳过）；已有相同框不会重复生成\n"
             "  · “导出全部Mask”一键为所有有分割标注的图片生成 PNG，无标注的跳过\n"
             "  · Ctrl+O 打开图片，Ctrl+Shift+O 打开文件夹，Ctrl+S 手动保存\n"
             "  · ↑ / ↓ 切换上一张 / 下一张（也可用 Ctrl+Left / Ctrl+Right）",
